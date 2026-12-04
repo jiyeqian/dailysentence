@@ -24,8 +24,21 @@ cd "$ROOT"
 
 # ---- --verify：部署后跑一次，确认线上存档没丢 ----
 # （不带 data/ 上传的安全前提是沙箱复用；沙箱真被重建时这是唯一能当场发现的办法）
+#
+# 2026-12-04 起宿主对站点加了「完整链接」门槛：裸路径一律 403，先访问
+# 带 ?sharecode= 的入口拿到 cookie（__wb_rsc，全域 30 天）后才放行子路径。
+# sharecode 存 .deploy/sharecode（gitignored；重新发布若换码，更新该文件即可）。
 if [[ "${1:-}" == "--verify" ]]; then
-  days="$(curl -s -m 20 "$URL/api/archive" | node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{try{const j=JSON.parse(s);console.log((j.days||[]).length)}catch(e){console.log("ERR")}})')"
+  SC_FILE="$STAGE/sharecode"
+  SHARECODE="${SHARECODE:-$(cat "$SC_FILE" 2>/dev/null || true)}"
+  cj="$(mktemp)"
+  trap 'rm -f "$cj"' EXIT
+  if [[ -n "$SHARECODE" ]]; then
+    curl -s -m 20 -c "$cj" -o /dev/null "$URL/?sharecode=$SHARECODE"
+  else
+    echo "（未找到 $SC_FILE，裸 URL 会被宿主 403 —— 若报 ERR 先补 sharecode）" >&2
+  fi
+  days="$(curl -s -m 20 -b "$cj" "$URL/api/archive" | node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{try{const j=JSON.parse(s);console.log((j.days||[]).length)}catch(e){console.log("ERR")}})')"
   echo "archive days = $days"
   if [[ "$days" == "ERR" || "$days" == "0" ]]; then
     echo "⚠️ 存档异常，检查沙箱是否被重建"
@@ -54,9 +67,30 @@ if git rev-parse --verify --quiet origin/main >/dev/null; then
 fi
 
 # ---- 打包 ----
+# sharecode 存在 $STAGE/sharecode，而打包第一步就是 rm -rf $STAGE —— 先读出来再写回。
+SC_FILE="$STAGE/sharecode"
+SHARECODE="${SHARECODE:-$(cat "$SC_FILE" 2>/dev/null || true)}"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
+[[ -n "$SHARECODE" ]] && printf '%s\n' "$SHARECODE" > "$SC_FILE"
 git archive "$SHA" app/server.js app/package.json app/public | tar -x -C "$STAGE"
+
+# ---- 注入 sharecode（宿主「完整链接」门槛，2026-12-04 起）----
+# 仓库里的 index.html / manifest.webmanifest 只写占位符 __WB_SHARECODE__，不存真实码；
+# 打包时替换为当前值。没有 sharecode 时整段剥掉，退回裸路径。
+# iOS 抓 apple-touch-icon / 读 manifest / 启动 Web App 都不带浏览器 cookie，
+# 所以这三类 URL 必须自带 sharecode 才能过宿主的门槛。
+if [[ -n "$SHARECODE" ]]; then
+  for f in "$APP/public/index.html" "$APP/public/manifest.webmanifest"; do
+    if [[ -f "$f" ]]; then sed -i.bak "s/__WB_SHARECODE__/$SHARECODE/g" "$f" && rm -f "$f.bak"; fi
+  done
+  echo "sharecode 注入：$SHARECODE"
+else
+  for f in "$APP/public/index.html" "$APP/public/manifest.webmanifest"; do
+    if [[ -f "$f" ]]; then sed -i.bak 's/?sharecode=__WB_SHARECODE__//g' "$f" && rm -f "$f.bak"; fi
+  done
+  echo "⚠️ 未找到 $SC_FILE —— 载荷退回裸路径，线上会被宿主 403"
+fi
 
 # ---- 完整性闸门 ----
 # git archive 对不存在的路径是静默跳过的：老 commit 的文件结构可能不同，
